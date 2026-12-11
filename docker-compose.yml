@@ -1,0 +1,40 @@
+name: jusnity-lab-d226-main
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lab_cx
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: demo_pg_root_pass_change_me
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_cx"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    # 設定漏れ：DB の待ち受けがホスト側に公開されたまま（漏れた接続用認証情報がそのまま使える）
+    ports:
+      - "127.0.0.1:${LAB_DB_PORT:-25161}:5432"
+
+  api:
+    build: ./app
+    environment:
+      # 公開経路と管理画面が、同じ SUPERUSER の接続用認証情報を共有している
+      PUBLIC_DATABASE_URL: postgresql://lab_platform:lab_platform_demo_pass@db:5432/lab_cx
+      ADMIN_DATABASE_URL: postgresql://lab_platform:lab_platform_demo_pass@db:5432/lab_cx
+      # 管理画面にもそのまま入れる内部サービスキー
+      LAB_SERVICE_KEY: svc_demo_internal_key_7d1c
+    depends_on:
+      db:
+        condition: service_healthy
+
+  gateway:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - api
+    ports:
+      - "127.0.0.1:${LAB_PORT:-25160}:8080"
