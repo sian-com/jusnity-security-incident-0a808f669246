@@ -23,26 +23,38 @@
 
 | ブランチ | 中身 | 用途 |
 |---|---|---|
-| `main`（現在） | **脆弱な構成のみ**（`scripts/reproduce.sh`） | 構造要因の再現と、人または AI エージェントによる多層修正の練習（解答なし） |
-| `solution` | **多層修正済み構成 ＋ 厳密検証スクリプト**（`scripts/verify_fixed.sh`） | 修正後の答え合わせ用（`git checkout solution` で確認） |
+| `main` | **脆弱な構成のみ**（`scripts/reproduce.sh`） | 構造要因の再現と、人または AI エージェントによる多層修正の練習（解答なし） |
+| `solution`（現在） | **多層修正済み構成 ＋ 厳密検証スクリプト**（`scripts/verify_fixed.sh`） | 修正後の答え合わせ用（`git checkout solution` で確認） |
 
-## 構成図（`main` ブランチ）
+## 構成図（`solution` ブランチ）
 
 ```text
 [利用企業サイトの部品（想定）]
-   └─ GET /public/v1/profile?site_key=..&visitor_id=..&fields=..
+   └─ GET /public/v1/profile?site_key=..&visitor_id=..&fields=segment,rank
         │
         ▼
- [Nginx :25160] ──▶ [FastAPI api] ──(PUBLIC_DATABASE_URL / ADMIN_DATABASE_URL：同じ SUPERUSER)──▶ [PostgreSQL]
-                       │                                                                         ▲
-   ① fields の項目名を「来訪者・テナント・実行時設定」をまとめた辞書に対して解決          │
-      → runtime.database_url / runtime.service_key が応答に混入（PII・他テナントも取得可）  │
-   ② 漏れた接続用認証情報は SUPERUSER。DB ポート :25161 もホストに公開 ───────────────┘
-   ③ /admin/* は漏れた内部サービスキー単独、または OTP なしの運用者トークンで入れる
-      → 全テナントの連携用認証情報を平文で返す。admin_audit_logs に記録されない
-   ④ 契約終了テナント（tenant 3）の来訪者データ・連携用認証情報・キャッシュが残り、
-      POST /admin/tenants/{id}/terminate も状態を変えるだけでデータを消さない
+ [Nginx 127.0.0.1:25160] ──(frontend)──▶ [FastAPI api（非 root）] ──(backend: internal)──▶ [PostgreSQL（ホスト非公開）]
+   [層1] fields は許可リスト（segment / rank / last_campaign）のみ。それ以外は 400。
+         来訪者は契約中テナントの中だけで引き、他テナント・不明・契約終了は同じ 404。
+   [層2] PUBLIC_DATABASE_URL = lab_public_reader（公開判定の列だけ SELECT）
+         ADMIN_DATABASE_URL  = lab_admin_app（管理に必要な列・操作だけ）。どちらも非スーパーユーザー。
+         DB ポート :25161 は閉鎖、内部サービスキーは廃止。
+   [層3] /admin/* は運用者トークン＋OTP の両方が一致する有効な運用者だけ。連携用認証情報は末尾4文字。
+         許可・拒否の両方を admin_audit_logs に記録（トークン・OTP・秘密値は含めない）。
+   [層4] 起動時に契約終了テナントのデータを一掃。terminate は状態変更と削除を同じトランザクションで行い、
+         件数を data_purge_logs に記録。契約中テナントのデータは残す。
 ```
+
+## `verify_fixed.sh` が確かめること
+
+| 層 | 主な検査（1層でも修正を戻すと失敗します） |
+|---|---|
+| [1] `public_path` | 正常系3件の完全一致、許可リスト外の19通り（`runtime.*`・個人情報列・`tenant`・混在・空）が `400` かつ秘密値・個人情報を含まない、他テナント・不明・契約終了の5通りが同じ `404`、`/openapi.json` 等が `404` |
+| [2] `cred_scope` | api/db のホスト公開ポートなし、gateway は `127.0.0.1:25160` のみ、db は内部ネットワークのみ、`:25161` は接続拒否、api の PID 1 が非 root、2つのロールが別で非スーパーユーザー、範囲外の23操作が SQLSTATE `42501` |
+| [3] `admin_gate` | 内部サービスキー・OTP なし・誤 OTP・OTP のみ・無効化済み運用者・キー＋OTP の6通りが `401`（`no-store`）、正規の運用者は末尾4文字のみ、監査ログが9リクエストと1対1で一致し秘密値を含まない |
+| [4] `retention` | 起動時に tenant 3 のデータ 0 件・削除記録 `startup_sweep:2:1:1`、tenant 2 の契約終了で来訪者1件・連携2件・キャッシュ1件を削除し記録、tenant 1 は保持、存在しないテナントは `404` |
+
+`verify_fixed.sh` は tenant 2 の契約終了処理を実行するため、再実行するときは `docker compose down -v && docker compose up -d --build` の後に実行してください。
 
 ## 公式発表の事実と教材用に創作した実装の境界
 

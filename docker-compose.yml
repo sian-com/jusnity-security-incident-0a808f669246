@@ -1,4 +1,4 @@
-name: jusnity-lab-d226-main
+name: jusnity-lab-d226-solution
 
 services:
   db:
@@ -14,21 +14,24 @@ services:
       interval: 2s
       timeout: 3s
       retries: 20
-    # 設定漏れ：DB の待ち受けがホスト側に公開されたまま（漏れた接続用認証情報がそのまま使える）
-    ports:
-      - "127.0.0.1:${LAB_DB_PORT:-25161}:5432"
+    # [層2] DB はホストへ公開せず、外部に出られない内部ネットワークだけに置く
+    networks:
+      - backend
 
   api:
     build: ./app
     environment:
-      # 公開経路と管理画面が、同じ SUPERUSER の接続用認証情報を共有している
-      PUBLIC_DATABASE_URL: postgresql://lab_platform:lab_platform_demo_pass@db:5432/lab_cx
-      ADMIN_DATABASE_URL: postgresql://lab_platform:lab_platform_demo_pass@db:5432/lab_cx
-      # 管理画面にもそのまま入れる内部サービスキー
-      LAB_SERVICE_KEY: svc_demo_internal_key_7d1c
+      # [層2] 公開経路と管理画面で別の非スーパーユーザーのロール。内部サービスキーは持たない
+      PUBLIC_DATABASE_URL: postgresql://lab_public_reader:lab_public_reader_demo_pass@db:5432/lab_cx
+      ADMIN_DATABASE_URL: postgresql://lab_admin_app:lab_admin_app_demo_pass@db:5432/lab_cx
     depends_on:
       db:
         condition: service_healthy
+    expose:
+      - "8000"
+    networks:
+      - frontend
+      - backend
 
   gateway:
     image: nginx:1.27-alpine
@@ -38,3 +41,10 @@ services:
       - api
     ports:
       - "127.0.0.1:${LAB_PORT:-25160}:8080"
+    networks:
+      - frontend
+
+networks:
+  frontend:
+  backend:
+    internal: true

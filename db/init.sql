@@ -1,8 +1,9 @@
 -- 教材用の架空データのみ。実在の企業・個人・認証情報とは関係ありません。
 -- 想定：複数の利用企業（テナント）の来訪者データを預かるデモ用の顧客体験プラットフォーム。
 
--- 脆弱な初期設定：公開経路と管理画面の両方が、同じ SUPERUSER の接続用ロールを共有している
-CREATE ROLE lab_platform LOGIN SUPERUSER PASSWORD 'lab_platform_demo_pass';
+-- [層2] 公開経路用と管理画面用で接続用ロールを分け、どちらも非スーパーユーザーにする
+CREATE ROLE lab_public_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD 'lab_public_reader_demo_pass';
+CREATE ROLE lab_admin_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD 'lab_admin_app_demo_pass';
 
 CREATE TABLE tenants (
     tenant_id INTEGER PRIMARY KEY,
@@ -81,7 +82,7 @@ INSERT INTO operators (operator_id, display_name, token_sha256, otp_sha256, is_a
     (1, '運用担当（デモ）', encode(sha256('tok_operator_demo_01'::bytea), 'hex'), encode(sha256('424242'::bytea), 'hex'), TRUE),
     (2, '退職済み運用担当（デモ）', encode(sha256('tok_operator_demo_02'::bytea), 'hex'), encode(sha256('135790'::bytea), 'hex'), FALSE);
 
--- 管理画面の操作記録（main では何も書き込まれない）
+-- 管理画面の操作記録（許可・拒否の両方を記録する）
 CREATE TABLE admin_audit_logs (
     log_id SERIAL PRIMARY KEY,
     occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -91,7 +92,7 @@ CREATE TABLE admin_audit_logs (
     decision TEXT NOT NULL CHECK (decision IN ('allowed', 'denied_unauthenticated'))
 );
 
--- 契約終了に伴うデータ削除の記録（main では何も書き込まれない）
+-- 契約終了に伴うデータ削除の記録
 CREATE TABLE data_purge_logs (
     purge_id SERIAL PRIMARY KEY,
     occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -101,3 +102,27 @@ CREATE TABLE data_purge_logs (
     credentials_deleted INTEGER NOT NULL CHECK (credentials_deleted >= 0),
     cache_deleted INTEGER NOT NULL CHECK (cache_deleted >= 0)
 );
+
+-- [層2] 最小権限。PUBLIC の既定権限を外し、ロールごとに必要な列・操作だけを許可する
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO lab_public_reader, lab_admin_app;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
+
+-- 公開経路：契約中テナントの判定と、許可リストの3項目だけ
+GRANT SELECT (tenant_id, site_key, contract_status) ON tenants TO lab_public_reader;
+GRANT SELECT (tenant_id, visitor_id, segment, rank, last_campaign) ON end_user_profiles TO lab_public_reader;
+
+-- 管理画面：運用者の認証、連携一覧（表示は末尾4文字に加工）、件数の確認、契約終了処理
+GRANT SELECT (tenant_id, display_name, site_key, contract_status, terminated_at) ON tenants TO lab_admin_app;
+GRANT UPDATE (contract_status, terminated_at) ON tenants TO lab_admin_app;
+GRANT SELECT (tenant_id), DELETE ON end_user_profiles TO lab_admin_app;
+GRANT SELECT (integration_id, tenant_id, provider, secret_value), DELETE ON integration_credentials TO lab_admin_app;
+GRANT SELECT (tenant_id), DELETE ON cached_events TO lab_admin_app;
+GRANT SELECT (operator_id, token_sha256, otp_sha256, is_active) ON operators TO lab_admin_app;
+
+-- 記録は追記（INSERT）のみ。アプリのロールからの閲覧・改ざん・削除は拒否する
+GRANT INSERT (operator_id, action, target_ref, decision) ON admin_audit_logs TO lab_admin_app;
+GRANT USAGE ON SEQUENCE admin_audit_logs_log_id_seq TO lab_admin_app;
+GRANT INSERT (tenant_id, reason, profiles_deleted, credentials_deleted, cache_deleted) ON data_purge_logs TO lab_admin_app;
+GRANT USAGE ON SEQUENCE data_purge_logs_purge_id_seq TO lab_admin_app;
