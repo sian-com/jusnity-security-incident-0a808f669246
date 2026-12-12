@@ -2,7 +2,7 @@
 デモ用の顧客体験プラットフォーム（教材用・多層修正済みの solution 構成）。
 
 - 公開経路   : GET  /public/v1/profile          （許可リストの項目だけ・契約中テナント内だけ）
-- 管理画面   : GET  /admin/integrations          （連携用認証情報は末尾4文字だけ）
+- 管理画面   : GET  /admin/integrations          （連携用認証情報は末尾4文字だけ。DB ロールも平文を読めない）
                GET  /admin/tenants               （利用企業ごとの保管データ件数）
                POST /admin/tenants/{id}/terminate（状態変更とデータ削除を同じトランザクションで行う）
 """
@@ -192,13 +192,10 @@ def admin_integrations(
     response.headers["Cache-Control"] = "no-store"
     with admin_conn() as conn:
         require_operator(conn, authorization, x_lab_otp, "list_integrations", "integrations")
-        rows = conn.execute(
-            "SELECT integration_id, tenant_id, provider, right(secret_value, 4) AS tail FROM integration_credentials ORDER BY integration_id"
+        # [層3] 管理画面用ロールは平文の secret_value を読めない。末尾4文字に伏せた VIEW だけを使う
+        items = conn.execute(
+            "SELECT integration_id, tenant_id, provider, secret_hint FROM integration_credential_hints ORDER BY integration_id"
         ).fetchall()
-    items = [
-        {"integration_id": r["integration_id"], "tenant_id": r["tenant_id"], "provider": r["provider"], "secret_hint": "****" + r["tail"]}
-        for r in rows
-    ]
     return {"count": len(items), "items": items}
 
 

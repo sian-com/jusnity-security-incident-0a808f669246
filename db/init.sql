@@ -103,6 +103,12 @@ CREATE TABLE data_purge_logs (
     cache_deleted INTEGER NOT NULL CHECK (cache_deleted >= 0)
 );
 
+-- [層2] 管理画面に出す連携用認証情報は、末尾4文字に伏せた値だけを返す VIEW 経由にする。
+-- VIEW は所有者（postgres）の権限で元の表を読むため、管理画面用ロールには secret_value 列の権限を与えない
+CREATE VIEW integration_credential_hints AS
+    SELECT integration_id, tenant_id, provider, '****' || right(secret_value, 4) AS secret_hint
+    FROM integration_credentials;
+
 -- [層2] 最小権限。PUBLIC の既定権限を外し、ロールごとに必要な列・操作だけを許可する
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO lab_public_reader, lab_admin_app;
@@ -113,11 +119,12 @@ REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
 GRANT SELECT (tenant_id, site_key, contract_status) ON tenants TO lab_public_reader;
 GRANT SELECT (tenant_id, visitor_id, segment, rank, last_campaign) ON end_user_profiles TO lab_public_reader;
 
--- 管理画面：運用者の認証、連携一覧（表示は末尾4文字に加工）、件数の確認、契約終了処理
+-- 管理画面：運用者の認証、連携一覧（平文の secret_value は読めず、伏せた VIEW だけ）、件数の確認、契約終了処理
 GRANT SELECT (tenant_id, display_name, site_key, contract_status, terminated_at) ON tenants TO lab_admin_app;
 GRANT UPDATE (contract_status, terminated_at) ON tenants TO lab_admin_app;
 GRANT SELECT (tenant_id), DELETE ON end_user_profiles TO lab_admin_app;
-GRANT SELECT (integration_id, tenant_id, provider, secret_value), DELETE ON integration_credentials TO lab_admin_app;
+GRANT SELECT (integration_id, tenant_id, provider), DELETE ON integration_credentials TO lab_admin_app;
+GRANT SELECT ON integration_credential_hints TO lab_admin_app;
 GRANT SELECT (tenant_id), DELETE ON cached_events TO lab_admin_app;
 GRANT SELECT (operator_id, token_sha256, otp_sha256, is_active) ON operators TO lab_admin_app;
 

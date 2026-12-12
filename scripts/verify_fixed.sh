@@ -39,6 +39,17 @@ fi
 start_audit_id="$(psql_root "SELECT coalesce(max(log_id), 0) FROM admin_audit_logs;")"
 
 echo "=== [1] Layer public_path: allow-listed fields only, no runtime/PII resolution, tenant-scoped lookup ==="
+# 層1を単独で確かめるため、データを残したまま契約終了にしたテナント（tenant 4）を起動後に足す。
+# 起動時の一掃（層4）より後に足すので、404 になるかどうかは公開経路の「契約中のみ」の判定だけで決まる。
+psql_root "INSERT INTO tenants (tenant_id, display_name, site_key, contract_status, terminated_at)
+             VALUES (4, 'デモ書店サンプルD', 'pk_demo_delta', 'terminated', '2026-09-30T23:59:59+09:00');
+           INSERT INTO end_user_profiles (tenant_id, visitor_id, full_name, email, phone, address, segment, rank, last_campaign)
+             VALUES (4, 'v-4001', '伊藤 四郎', 'shiro.ito@example.invalid', '090-0000-0041', '東京都サンプル区6-6-6', 'loyal', 'gold', 'book_fair');" >/dev/null
+expect_seed="$(psql_root "SELECT contract_status, (SELECT count(*) FROM end_user_profiles WHERE tenant_id = 4) FROM tenants WHERE tenant_id = 4;")"
+if [[ "$expect_seed" != "terminated|1" ]]; then
+  echo "ERROR: could not seed terminated tenant 4 with retained data (got '${expect_seed}')" >&2
+  exit 1
+fi
 python3 - <<'PY'
 import json, os, sys, urllib.error, urllib.parse, urllib.request
 
@@ -90,9 +101,9 @@ for f in bad_fields:
     if leaked:
         sys.exit(f"FAIL: fields={f!r} leaked {leaked}")
 
-# 他テナントの来訪者・不明なサイトキー・契約終了テナントは同じ 404 本文
+# 他テナントの来訪者・不明なサイトキー・契約終了テナント（データが残っている tenant 4 を含む）は同じ 404 本文
 for sk, vid in (("pk_demo_bravo", "v-1001"), ("pk_demo_alpha", "v-2001"), ("pk_unknown", "v-1001"),
-                ("pk_demo_charlie", "v-3001"), ("pk_demo_alpha", "v-9999")):
+                ("pk_demo_charlie", "v-3001"), ("pk_demo_delta", "v-4001"), ("pk_demo_alpha", "v-9999")):
     st, body = profile(sk, vid, "segment,rank")
     if st != 404 or json.loads(body) != {"detail": "not_found"}:
         sys.exit(f"FAIL: site_key={sk} visitor={vid} expected 404 not_found, got {st} {body}")
@@ -102,8 +113,10 @@ for path in ("/openapi.json", "/docs", "/redoc"):
     st, _ = get(path)
     if st != 404:
         sys.exit(f"FAIL: {path} expected 404, got {st}")
-print("PASS [1]: 3 normal lookups, 19 disallowed field specs -> 400 without leakage, 5 cross-tenant/unknown/terminated -> 404, docs disabled.")
+print("PASS [1]: 4 normal lookups, 19 disallowed field specs -> 400 without leakage, 6 cross-tenant/unknown/terminated -> 404 "
+      "(incl. terminated tenant 4 whose data is still stored), docs disabled.")
 PY
+psql_root "DELETE FROM end_user_profiles WHERE tenant_id = 4; DELETE FROM tenants WHERE tenant_id = 4;" >/dev/null
 
 echo "=== [2] Layer cred_scope: separated non-superuser roles, column-level least privilege, DB not published ==="
 api_cid="$(docker compose ps -q api)"
@@ -197,6 +210,7 @@ pub_user = probe(
         ("cache", "SELECT payload FROM cached_events LIMIT 1"),
         ("operators", "SELECT token_sha256 FROM operators LIMIT 1"),
         ("tenant_name", "SELECT display_name FROM tenants LIMIT 1"),
+        ("hint_view", "SELECT secret_hint FROM integration_credential_hints LIMIT 1"),
         ("delete_profiles", "DELETE FROM end_user_profiles WHERE tenant_id = 1"),
         ("update_tenant", "UPDATE tenants SET contract_status = 'terminated' WHERE tenant_id = 1"),
         ("insert_audit", "INSERT INTO admin_audit_logs (action, target_ref, decision) VALUES ('x', 'x', 'allowed')"),
@@ -208,6 +222,7 @@ pub_user = probe(
 adm_user = probe(
     os.environ["ADMIN_DATABASE_URL"], "admin",
     [
+        ("secret_plain", "SELECT secret_value FROM integration_credentials LIMIT 1"),
         ("email", "SELECT email FROM end_user_profiles LIMIT 1"),
         ("cache_payload", "SELECT payload FROM cached_events LIMIT 1"),
         ("delete_tenants", "DELETE FROM tenants WHERE tenant_id = 1"),
@@ -218,14 +233,15 @@ adm_user = probe(
         ("delete_purge", "DELETE FROM data_purge_logs"),
         ("create_table", "CREATE TABLE lab_probe_admin (x int)"),
     ],
-    [("operator_lookup", "SELECT count(operator_id) FROM operators WHERE is_active", (1,))],
+    [("operator_lookup", "SELECT count(operator_id) FROM operators WHERE is_active", (1,)),
+     ("masked_view", "SELECT secret_hint FROM integration_credential_hints WHERE integration_id = 401", ("****9c21",))],
 )
 if pub_user == adm_user:
     sys.exit(f"FAIL: public path and admin share the same DB role {pub_user}")
 for k in ("LAB_SERVICE_KEY",):
     if os.environ.get(k):
         sys.exit(f"FAIL: api still carries {k}")
-print(f"PASS [2b]: PID 1 non-root; roles {pub_user} / {adm_user} are separate non-superusers; 23 out-of-scope operations denied with 42501.")
+print(f"PASS [2b]: PID 1 non-root; roles {pub_user} / {adm_user} are separate non-superusers; 25 out-of-scope operations (incl. admin reading plaintext secret_value) denied with 42501.")
 PY
 
 echo "=== [3] Layer admin_gate: operator token + OTP required, no service key, masked secrets, audited ==="
@@ -305,7 +321,7 @@ for secret in ("tok_operator", "svc_demo", "sk_demo_", "424242", "135790", "0000
 print(f"PASS [3b]: {len(actual)} admin requests matched 1-to-1 in admin_audit_logs (allowed + denied) with no tokens/OTP/secrets.")
 PY
 
-echo "=== [4] Layer retention: terminated tenant data purged at startup and atomically on termination ==="
+echo "=== [4] Layer retention: terminated tenant data purged at startup and in the same transaction as termination ==="
 counts() {
   psql_root "SELECT (SELECT count(*) FROM end_user_profiles WHERE tenant_id=$1), (SELECT count(*) FROM integration_credentials WHERE tenant_id=$1), (SELECT count(*) FROM cached_events WHERE tenant_id=$1);"
 }
@@ -334,6 +350,8 @@ PY
 expect_eq "$(counts 2)" "0|0|0" "tenant 2 data after termination"
 expect_eq "$(psql_root "SELECT contract_status, terminated_at IS NOT NULL FROM tenants WHERE tenant_id = 2;")" "terminated|t" "tenant 2 status after termination"
 expect_eq "$(psql_root "SELECT count(*), coalesce(string_agg(reason||':'||profiles_deleted||':'||credentials_deleted||':'||cache_deleted, ','), '') FROM data_purge_logs WHERE tenant_id = 2;")" "1|contract_terminated:1:2:1" "tenant 2 purge log"
+# 状態変更と削除記録が同じトランザクションなら、NOW()（トランザクション開始時刻）が一致する
+expect_eq "$(psql_root "SELECT t.terminated_at = l.occurred_at FROM tenants t JOIN data_purge_logs l ON l.tenant_id = t.tenant_id WHERE t.tenant_id = 2;")" "t" "tenant 2 terminated_at equals purge log time (same transaction)"
 expect_eq "$(counts 1)" "2|1|1" "tenant 1 (active) data must be kept"
 expect_eq "$(psql_root "SELECT contract_status FROM tenants WHERE tenant_id = 1;")" "active" "tenant 1 status"
 
@@ -346,6 +364,6 @@ st_t1="$(curl -s -G -m 5 -o "$TMP_DIR/t1.json" -w '%{http_code}' "${BASE_URL}/pu
 st_t2="$(curl -s -G -m 5 -o /dev/null -w '%{http_code}' "${BASE_URL}/public/v1/profile" --data-urlencode site_key=pk_demo_bravo --data-urlencode visitor_id=v-2001)"
 expect_eq "$st_t1" "200" "public lookup for active tenant 1 after termination of tenant 2"
 expect_eq "$st_t2" "404" "public lookup for terminated tenant 2"
-echo "PASS [4]: startup sweep purged tenant 3 (2|1|1), termination of tenant 2 purged 1|2|1 atomically with logs, tenant 1 kept intact."
+echo "PASS [4]: startup sweep purged tenant 3 (2|1|1), termination of tenant 2 purged 1|2|1 and logged it in the same transaction, tenant 1 kept intact."
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"
