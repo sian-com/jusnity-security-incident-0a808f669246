@@ -1,6 +1,6 @@
 # jusnity-security-incident-0a808f669246
 
-株式会社プレイドが2026年11月に公表した「KARTE」への不正アクセスの公式発表で示された構造上の要因（データ取得用の公開経路の内部処理の脆弱性 → 接続用認証情報の窃取 → 管理画面への不正アクセス、契約終了後に削除されるべき情報の保管）を手がかりに、同じ「つながり方」をローカル環境（`127.0.0.1`）で再現し、多層で修正する練習ができる非公式の学習用リポジトリです。
+株式会社プレイドが2026年11月に公表した「KARTE」への不正アクセスの公式発表で示された侵入の流れ（データ取得用の公開経路の内部処理の脆弱性 → 接続用認証情報の窃取 → 管理画面への不正アクセス）と、漏えいの範囲が広がった理由（契約終了後に削除されるべき情報の保管）を手がかりに、同じ「つながり方」をローカル環境（`127.0.0.1`）で再現し、多層で修正する練習ができる非公式の学習用リポジトリです。
 
 解説記事：[KARTE への不正アクセス（2026年11月）の整理と多層対策（Jusnity）](https://jusnity.shian.space/blog/security-incident-0a808f669246/)
 
@@ -86,11 +86,15 @@ docker compose up -d --build
 
 ```bash
 docker compose down -v
-git checkout solution
+# 自分の修正を残す場合は、切り替える前に別ブランチへコミットする（未コミットの変更があると git が切り替えを止めます）
+git switch -c my-fix && git add -A && git commit -m "my fix"
+git switch solution
 docker compose up -d --build
 ./scripts/verify_fixed.sh
 docker compose down -v
 ```
+
+`verify_fixed.sh` は `solution` ブランチ専用です（`/ready` の `variant` が `hardened-solution` のときだけ動きます）。自分の修正は、`solution` の README にある「`verify_fixed.sh` が確かめること」の表と照らし合わせて確認してください。
 
 ## 関連リンク（Jusnity）
 
